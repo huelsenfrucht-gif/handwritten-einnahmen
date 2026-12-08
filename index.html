@@ -376,7 +376,7 @@ function board(){
   $('#board').innerHTML=r.map(x=>`<div class="cell" role="listitem"><span class="s">${esc(x[0])}</span><span class="v">${x[1]?`<i>${esc(x[1])}</i>`:''}${esc(x[2])}</span><span class="n">${esc(x[3])}</span></div>`).join('');
 }
 function appStats(){
-  const A=S.apps||{},ks=Object.keys(A).sort();if(!ks.length)return null;
+  const A=S.apps||{},all=Object.keys(A).sort(),f=all.findIndex(d=>A[d].d||A[d].r||A[d].u),ks=f<0?[]:all.slice(f);if(!ks.length)return null;
   const sum=(f,u,k)=>ks.reduce((t,d)=>d>=f&&d<=u?t+(A[d][k]||0):t,0);
   const last=ks[ks.length-1],tot=sum('0',last,'d'),cc={};
   for(const d of ks)for(const[c,n]of Object.entries(A[d].c||{}))cc[c]=(cc[c]||0)+n;
