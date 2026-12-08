@@ -4,7 +4,7 @@ name: AdMob-Abgleich
 # GitHub startet geplante Läufe manchmal einige Minuten später.
 on:
   schedule:
-    - cron: "*/15 * * * *"
+    - cron: "7,22,37,52 * * * *"
   workflow_dispatch:
   push:
     branches: [main]
