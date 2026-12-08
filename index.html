@@ -111,7 +111,8 @@ summary{cursor:pointer;font-size:14px;min-height:34px;display:flex;align-items:c
 .empty{color:var(--mut);font:13px var(--mono);padding:10px 0;margin:0;text-transform:uppercase}
 #toast{position:fixed;left:50%;bottom:18px;transform:translateX(-50%);background:#000;border:1px solid var(--led);color:var(--led);padding:6px 6px 6px 14px;display:flex;gap:12px;align-items:center;font:14px var(--dot);max-width:calc(100% - 32px)}
 #toast button{font:600 13px var(--cond);letter-spacing:.06em;text-transform:uppercase;background:var(--led);color:#000;border:0;min-height:36px;padding:0 12px;cursor:pointer}
-@media(max-width:1000px){.board{grid-template-columns:repeat(3,minmax(0,1fr))}}
+.b2{margin-top:10px}.b2h{grid-column:1/-1;font:600 12px/1 var(--cond);letter-spacing:.14em;text-transform:uppercase;color:var(--mut);padding:10px 0 4px}
+@media(max-width:1000px){.board:not(.b2){grid-template-columns:repeat(3,minmax(0,1fr))}}
 @media(max-width:900px){.grid,.grid2{grid-template-columns:minmax(0,1fr)}}
 @media(max-width:620px){.board{grid-template-columns:repeat(2,minmax(0,1fr));column-gap:16px;padding:4px 12px}.cell{grid-template-columns:minmax(0,1fr);gap:2px}.cell .s{font-size:13px}.cell .v{text-align:left}.meta{text-align:left}td,th{padding-left:5px;padding-right:5px}.hs{display:none}}
 </style>
@@ -120,10 +121,11 @@ summary{cursor:pointer;font-size:14px;min-height:34px;display:flex;align-items:c
 <div class="wrap">
   <header class="top">
     <div><p class="k">Handwritten · Werbefinanzierte iPad-App</p><h1>Ergebnis<span>rechnung</span></h1></div>
-    <div class="meta"><div>Stand <b id="now">–</b> · EUR</div><div id="sync">AdMob: nicht verbunden</div><div id="st">Lädt …</div></div>
+    <div class="meta"><div>Stand <b id="now">–</b> · EUR</div><div id="sync">AdMob: nicht verbunden</div><div id="asc-st">App Store: nicht verbunden</div><div id="st">Lädt …</div></div>
   </header>
   <div class="tape" aria-hidden="true"><div class="tape-in" id="tape"></div></div>
   <div class="board" id="board" role="list" aria-label="Kurstafel"></div>
+  <div class="board b2" id="board2" role="list" aria-label="App Store" hidden></div>
   <p class="deck" id="deck"></p>
 
   <div class="grid">
@@ -151,6 +153,10 @@ summary{cursor:pointer;font-size:14px;min-height:34px;display:flex;align-items:c
       <section aria-labelledby="h-m">
         <h2 id="h-m">Monate</h2>
         <div class="scroll" id="mons"></div>
+      </section>
+      <section aria-labelledby="h-a">
+        <h2 id="h-a">App Store <small id="a-meta"></small></h2>
+        <div class="scroll" id="apps"></div>
       </section>
     </div>
     <div>
@@ -259,6 +265,13 @@ function clean(o){
     s.exp.push({id:String(x.id||Math.random().toString(36).slice(2,10)).slice(0,20),name:String(x.name||'Kosten').slice(0,80),amt:Math.round(m*100)/100,date:x.date,yearly:!!x.yearly});
   }
   s.exp.sort((p,q)=>p.date<q.date?-1:p.date>q.date?1:0);
+  if(o.apps&&typeof o.apps==='object')for(const[k,v]of Object.entries(o.apps)){
+    if(!DRE.test(k)||!v||typeof v!=='object')continue;
+    const r={};for(const f of['d','r','u']){const n=Number(v[f]);r[f]=Number.isFinite(n)?Math.round(n):0}
+    if(v.c&&typeof v.c==='object'){const c={};for(const[cc,n]of Object.entries(v.c))if(/^[A-Z]{2}$/.test(cc)&&Number.isFinite(Number(n)))c[cc]=Math.round(Number(n));if(Object.keys(c).length)r.c=c}
+    (s.apps=s.apps||{})[k]=r;
+  }
+  if(o.asc&&typeof o.asc==='object'&&typeof o.asc.at==='string'&&!isNaN(new Date(o.asc.at)))s.asc={at:o.asc.at.slice(0,40),through:DRE.test(o.asc.through)?o.asc.through:''};
   if(o.sync&&typeof o.sync==='object'&&typeof o.sync.at==='string'&&!isNaN(new Date(o.sync.at)))s.sync={at:o.sync.at.slice(0,40),through:DRE.test(o.sync.through)?o.sync.through:''};
   return s;
 }
@@ -325,11 +338,13 @@ function calc(){
 }
 
 /* ---------- Anzeige ---------- */
-function render(){C=calc();head();board();tape();guv();days();months();exps();draw()}
+function render(){C=calc();head();board();board2();tape();guv();days();months();apps();exps();draw()}
 function head(){
   const c=C,now=new Date();
   $('#now').textContent=dn(c.t)+' '+pad(now.getHours())+':'+pad(now.getMinutes());
   const sy=S.sync&&new Date(S.sync.at);
+  const as=S.asc&&new Date(S.asc.at);
+  $('#asc-st').textContent=as&&S.asc.through?`App Store: Downloads bis ${dsh(S.asc.through)}`:'App Store: nicht verbunden';
   $('#sync').textContent=sy?`AdMob: Abgleich ${dsh(ds(sy))} ${pad(sy.getHours())}:${pad(sy.getMinutes())}`:'AdMob: nicht verbunden';
   $('#sync-info').textContent=sy?`Automatischer Abgleich aktiv. Letzter Abgleich ${dn(ds(sy))}, ${pad(sy.getHours())}:${pad(sy.getMinutes())} Uhr. Der laufende Tag ist vorläufig.`:'Automatischer Abgleich noch nicht eingerichtet (Google-Zugang fehlt). Bis dahin von Hand buchen oder einen Bericht importieren.';
   let d;
@@ -360,11 +375,42 @@ function board(){
   ];
   $('#board').innerHTML=r.map(x=>`<div class="cell" role="listitem"><span class="s">${esc(x[0])}</span><span class="v">${x[1]?`<i>${esc(x[1])}</i>`:''}${esc(x[2])}</span><span class="n">${esc(x[3])}</span></div>`).join('');
 }
+function appStats(){
+  const A=S.apps||{},ks=Object.keys(A).sort();if(!ks.length)return null;
+  const sum=(f,u,k)=>ks.reduce((t,d)=>d>=f&&d<=u?t+(A[d][k]||0):t,0);
+  const last=ks[ks.length-1],tot=sum('0',last,'d'),cc={};
+  for(const d of ks)for(const[c,n]of Object.entries(A[d].c||{}))cc[c]=(cc[c]||0)+n;
+  const w=sum(addD(last,-6),last,'d'),pw=sum(addD(last,-13),addD(last,-7),'d');
+  return{A,ks,last,tot,upd:sum('0',last,'u'),re:sum('0',last,'r'),w,pw,prev:A[addD(last,-1)],cc:Object.entries(cc).sort((p,q)=>q[1]-p[1])};
+}
+const ccs=l=>l.filter(x=>x[1]>0).slice(0,3).map(([c,n])=>c+' '+NUM.format(n)).join(' · ');
+function board2(){
+  const st=appStats(),el=$('#board2');
+  if(!st){el.hidden=true;return}
+  el.hidden=false;const x=st.A[st.last];
+  const r=[
+    ['DOWNLOADS',st.w>0?'↑':'=',NUM.format(st.tot),'neu seit Start · Updates '+NUM.format(st.upd)],
+    [dsh(st.last).toUpperCase(),st.prev?arr(x.d,st.prev.d):'',NUM.format(x.d),'neue Downloads (letzter Bericht)'],
+    ['7 TAGE',arr(st.w,st.pw),NUM.format(st.w),'Ø '+N1.format(st.w/7)+' je Tag · Vorwoche '+NUM.format(st.pw)],
+    ['UMSATZ/DL','',st.tot?a(C.inc/st.tot):'–','Werbeumsatz je Download']
+  ];
+  el.innerHTML='<div class="b2h">App Store · Downloads'+(st.cc.length?' · '+esc(ccs(st.cc)):'')+'</div>'+r.map(x=>`<div class="cell" role="listitem"><span class="s">${esc(x[0])}</span><span class="v">${x[1]?`<i>${esc(x[1])}</i>`:''}${esc(x[2])}</span><span class="n">${esc(x[3])}</span></div>`).join('');
+}
+function apps(){
+  const st=appStats(),el=$('#apps');
+  if(!st){$('#a-meta').textContent='';el.innerHTML='<p class="empty">Noch keine Daten von Apple.</p>';return}
+  $('#a-meta').textContent=`${NUM.format(st.tot)} Downloads gesamt`;
+  const rows=[...st.ks].reverse().slice(0,31);
+  el.innerHTML=`<table><thead><tr><th>Datum</th><th>Neu</th><th class="hs">Erneut</th><th>Updates</th><th>Länder</th></tr></thead><tbody>`+
+    rows.map(d=>{const x=st.A[d];return `<tr><td>${WD[pd(d).getDay()]} ${esc(dn(d))}</td><td>${NUM.format(x.d)}</td><td class="hs">${NUM.format(x.r)}</td><td>${NUM.format(x.u)}</td><td>${esc(ccs(Object.entries(x.c||{}).sort((p,q)=>q[1]-p[1])))||'–'}</td></tr>`}).join('')+
+    `</tbody></table><p class="note">Apple meldet einen Tag erst am Folgetag (US-Westküstenzeit). Neu = Erstdownloads, Erneut = erneut geladen.</p>`;
+}
 function tape(){
   const c=C,ks=c.keys.slice(-21).reverse();
   const parts=ks.map(d=>{const x=S.days[d],pv=S.days[addD(d,-1)];return `<span><b>${esc(dsh(d))}</b> ${pv?arr(x.e,pv.e):'='} ${esc(a(x.e))}</span>`});
   parts.unshift(`<span><b>UMSATZ</b> ${esc(a(c.inc))}</span>`,`<span><b>KOSTEN</b> ${esc(a(c.exp))}</span>`,`<span><b>ERGEBNIS</b> ${esc(a(c.res))}</span>`);
   if(c.rpm!=null)parts.push(`<span><b>RPM</b> ${esc(a(c.rpm))}</span>`);
+  const st=appStats();if(st)parts.splice(3,0,`<span><b>DOWNLOADS</b> ${esc(NUM.format(st.tot))}</span>`,`<span><b>DL ${esc(dsh(st.last))}</b> ${st.prev?arr(st.A[st.last].d,st.prev.d):'='} ${esc(NUM.format(st.A[st.last].d))}</span>`);
   const h=parts.join('');if(h===tapeKey)return;tapeKey=h;
   const el=$('#tape');el.innerHTML=h+h;el.style.setProperty('--dur',Math.max(30,parts.length*4)+'s');
 }

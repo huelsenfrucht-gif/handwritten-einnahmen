@@ -30,12 +30,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: AdMob abrufen
+      - name: AdMob und App Store abrufen
         id: admob
         env:
           ADMOB_CLIENT_ID: ${{ secrets.ADMOB_CLIENT_ID }}
           ADMOB_CLIENT_SECRET: ${{ secrets.ADMOB_CLIENT_SECRET }}
           ADMOB_REFRESH_TOKEN: ${{ secrets.ADMOB_REFRESH_TOKEN }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_VENDOR: ${{ secrets.ASC_VENDOR }}
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
         run: python3 -I .github/admob_sync.py zusammenfuehren data.json
 
       - name: Geänderte Tageswerte speichern

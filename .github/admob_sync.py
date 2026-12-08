@@ -20,6 +20,11 @@ Nur Python-Standardbibliothek, keine Installation nötig.
       der öffentlichen Seite. Danach gleicht GitHub alle 15 Minuten selbst ab,
       auch wenn der Mac aus ist. Die Werte werden nicht angezeigt.
 
+  python3 admob_sync.py apple <AuthKey_….p8> <Issuer-ID> <Anbieter-Nr>
+      Einmalig: prüft den App-Store-Connect-Schlüssel (Rolle „Verkauf und
+      Berichte“) mit einem Abruf und hinterlegt ihn als Secrets bei GitHub.
+      Danach kommen die Downloads je Tag mit in die öffentliche Seite.
+
   python3 admob_sync.py zusammenfuehren data.json
       (läuft bei GitHub) Holt die letzten 45 Tage und schreibt sie in data.json.
       Zugang aus den Umgebungsvariablen ADMOB_CLIENT_ID, ADMOB_CLIENT_SECRET,
@@ -28,7 +33,12 @@ Nur Python-Standardbibliothek, keine Installation nötig.
 Die Zugangsdaten verlassen den Mac nie; sie gehen nur an Google.
 """
 import base64
+import csv
 import datetime as dt
+import gzip
+import io
+import tempfile
+import time
 import hashlib
 import http.server
 import json
@@ -51,6 +61,8 @@ TOKEN_URL = "https://oauth2.googleapis.com/token"
 API = "https://admob.googleapis.com/v1"
 REPO = "huelsenfrucht-gif/handwritten-einnahmen"
 ENV = ("ADMOB_CLIENT_ID", "ADMOB_CLIENT_SECRET", "ADMOB_REFRESH_TOKEN")
+ASC_ENV = ("ASC_ISSUER_ID", "ASC_KEY_ID", "ASC_VENDOR", "ASC_PRIVATE_KEY")
+ASC_API = "https://api.appstoreconnect.apple.com/v1/salesReports"
 
 
 def _env():
@@ -247,20 +259,157 @@ def abrufen(tage=45):
     return auswerten(stream, start, end)
 
 
+# ---------- Apple: Downloads aus den Verkaufsberichten ----------
+
+def _b64(b):
+    return base64.urlsafe_b64encode(b).decode().rstrip("=")
+
+
+def _der_zu_roh(der):
+    """ECDSA-Signatur von openssl (DER) in das JWT-Format r||s (je 32 Byte)."""
+    i = 2 if der[1] < 0x80 else 2 + (der[1] & 0x7F)
+    out = b""
+    for _ in range(2):
+        assert der[i] == 0x02
+        n = der[i + 1]
+        out += der[i + 2:i + 2 + n].lstrip(b"\x00").rjust(32, b"\x00")
+        i += 2 + n
+    return out
+
+
+def _asc_token(issuer, key_id, key_pem):
+    head = _b64(json.dumps({"alg": "ES256", "kid": key_id, "typ": "JWT"}).encode())
+    now = int(time.time())
+    body = _b64(json.dumps({"iss": issuer, "iat": now, "exp": now + 1100, "aud": "appstoreconnect-v1"}).encode())
+    msg = (head + "." + body).encode()
+    fd, path = tempfile.mkstemp(suffix=".p8")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(key_pem)
+        p = subprocess.run(["openssl", "dgst", "-sha256", "-sign", path], input=msg,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    finally:
+        os.remove(path)
+    if p.returncode:
+        raise Fehler("Der Apple-Schlüssel ließ sich nicht lesen (.p8-Datei prüfen).")
+    return head + "." + body + "." + _b64(_der_zu_roh(p.stdout))
+
+
+def _asc_tag(token, vendor, day):
+    """Ein Tag aus dem Verkaufsbericht: Downloads, erneute Downloads, Updates, Länder. None = noch kein Bericht."""
+    q = urllib.parse.urlencode({
+        "filter[frequency]": "DAILY", "filter[reportType]": "SALES", "filter[reportSubType]": "SUMMARY",
+        "filter[vendorNumber]": vendor, "filter[reportDate]": day, "filter[version]": "1_0"})
+    req = urllib.request.Request(ASC_API + "?" + q)
+    req.add_header("Authorization", "Bearer " + token)
+    req.add_header("Accept", "application/a-gzip")
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            raw = r.read()
+    except urllib.error.HTTPError as e:
+        text = e.read().decode("utf-8", "replace")
+        if e.code == 404 and "no sales" in text.lower():
+            return {"d": 0, "r": 0, "u": 0}
+        if e.code == 404:
+            return None
+        if e.code in (401, 403):
+            raise Fehler("Apple lehnt den Schlüssel ab (%s). Rolle „Verkauf und Berichte“ und Issuer-ID prüfen." % e.code)
+        raise Fehler("Apple antwortet mit Fehler %s: %s" % (e.code, text[:300]))
+    except urllib.error.URLError as e:
+        raise Fehler("Keine Verbindung zu Apple: %s" % e.reason)
+    try:
+        raw = gzip.decompress(raw)
+    except OSError:
+        pass
+    out = {"d": 0, "r": 0, "u": 0, "c": {}}
+    for row in csv.DictReader(io.StringIO(raw.decode("utf-8", "replace")), delimiter="\t"):
+        t = (row.get("Product Type Identifier") or "").strip()
+        t = t[1:] if t.startswith("F") else t
+        try:
+            n = int(float(row.get("Units") or 0))
+        except ValueError:
+            continue
+        if t[:1] == "1":
+            out["d"] += n
+            cc = (row.get("Country Code") or "").strip().upper()[:2]
+            if cc:
+                out["c"][cc] = out["c"].get(cc, 0) + n
+        elif t[:1] == "3":
+            out["r"] += n
+        elif t[:1] == "7":
+            out["u"] += n
+    if not out["c"]:
+        del out["c"]
+    return out
+
+
+def _asc_env():
+    return all(os.environ.get(k) for k in ASC_ENV)
+
+
+def apple_tage(bekannt, issuer, key_id, vendor, key_pem, tage=35):
+    """Holt fehlende Tage (und die letzten 3 Tage neu). Gibt {Datum: Werte} zurück."""
+    token = _asc_token(issuer, key_id, key_pem)
+    heute = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=8)).date()  # Apple rechnet in Pacific Time
+    neu = {}
+    for k in range(1, tage + 1):
+        d = (heute - dt.timedelta(days=k)).isoformat()
+        if d in bekannt and k > 3:
+            continue
+        v = _asc_tag(token, vendor, d)
+        if v is not None:
+            neu[d] = v
+    return neu
+
+
 def zusammenfuehren(path, tage=45):
     """Schreibt die AdMob-Werte in data.json (Kosten bleiben). Gibt zurück, ob sich Tageswerte geändert haben."""
     with open(path, encoding="utf-8") as f:
         data = json.load(f)
-    r = abrufen(tage)
-    days = dict(data.get("days") or {})
-    before = json.dumps(days, sort_keys=True)
-    days.update(r["days"])
-    data["days"] = dict(sorted(days.items()))
+    before = json.dumps([data.get("days"), data.get("apps")], sort_keys=True)
+    jetzt = dt.datetime.now().astimezone().replace(microsecond=0).isoformat()
+    if _env():
+        try:
+            r = abrufen(tage)
+            days = dict(data.get("days") or {})
+            days.update(r["days"])
+            data["days"] = dict(sorted(days.items()))
+            data["sync"] = {"at": jetzt, "through": r["through"]}
+        except Fehler as e:
+            print("::warning::AdMob-Abgleich fehlgeschlagen: %s" % e)
+    if _asc_env():
+        try:
+            apps = dict(data.get("apps") or {})
+            apps.update(apple_tage(apps, os.environ["ASC_ISSUER_ID"], os.environ["ASC_KEY_ID"],
+                                   os.environ["ASC_VENDOR"], os.environ["ASC_PRIVATE_KEY"]))
+            data["apps"] = dict(sorted(apps.items()))
+            data["asc"] = {"at": jetzt, "through": max(apps) if apps else ""}
+        except Fehler as e:
+            print("::warning::Apple-Abgleich fehlgeschlagen: %s" % e)
     data["v"] = 1
-    data["sync"] = {"at": dt.datetime.now().astimezone().replace(microsecond=0).isoformat(), "through": r["through"]}
     with open(path, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=1, sort_keys=True)
-    return json.dumps(data["days"], sort_keys=True) != before
+    return json.dumps([data.get("days"), data.get("apps")], sort_keys=True) != before
+
+
+def apple_einrichten(p8, issuer, vendor):
+    p8 = os.path.expanduser(p8)
+    if not os.path.exists(p8):
+        raise Fehler("Datei nicht gefunden: %s" % p8)
+    key_pem = open(p8).read()
+    if "PRIVATE KEY" not in key_pem:
+        raise Fehler("Das ist keine .p8-Schlüsseldatei von App Store Connect.")
+    key_id = os.path.basename(p8).replace("AuthKey_", "").replace(".p8", "")
+    gestern = apple_tage({}, issuer, key_id, vendor, key_pem, tage=2)
+    print("Apple antwortet: %s" % (", ".join("%s: %d Downloads" % (d, v["d"]) for d, v in sorted(gestern.items())) or "Schlüssel gültig, Bericht für gestern noch nicht da"))
+    _write_private(os.path.join(DIR, "apple.json"), {"issuer": issuer, "key_id": key_id, "vendor": vendor, "key": key_pem})
+    for name, wert in (("ASC_ISSUER_ID", issuer), ("ASC_KEY_ID", key_id), ("ASC_VENDOR", vendor), ("ASC_PRIVATE_KEY", key_pem)):
+        p = subprocess.run(["gh", "secret", "set", name, "-R", REPO], input=wert, text=True,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        if p.returncode:
+            raise Fehler("GitHub hat %s nicht gespeichert: %s" % (name, p.stderr.strip()[:300]))
+    subprocess.run(["gh", "workflow", "run", "abgleich.yml", "-R", REPO], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    print("Apple-Schlüssel bei GitHub hinterlegt. Die Downloads erscheinen nach dem nächsten Abgleich.")
 
 
 def github():
@@ -291,16 +440,14 @@ def main(argv):
             print(json.dumps(abrufen(tage), ensure_ascii=False))
         elif len(argv) == 2 and argv[1] == "github":
             github()
+        elif len(argv) == 5 and argv[1] == "apple":
+            apple_einrichten(argv[2], argv[3], argv[4])
         elif len(argv) == 3 and argv[1] == "zusammenfuehren":
-            if not _env():
-                print("::notice::Kein AdMob-Zugang hinterlegt, Daten bleiben unverändert.")
+            if not _env() and not _asc_env():
+                print("::notice::Kein Zugang hinterlegt, Daten bleiben unverändert.")
                 return 0
-            try:
-                changed = zusammenfuehren(argv[2])
-            except Fehler as e:
-                # alte Zahlen bleiben stehen, die Seite wird trotzdem veröffentlicht
-                print("::warning::AdMob-Abgleich fehlgeschlagen: %s" % e)
-                return 0
+            # Fehler einzelner Quellen werden als Warnung gemeldet; die Seite wird trotzdem veröffentlicht
+            changed = zusammenfuehren(argv[2])
             out = os.environ.get("GITHUB_OUTPUT")
             if out:
                 with open(out, "a") as f:
